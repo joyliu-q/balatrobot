@@ -3327,7 +3327,10 @@ def _assign_action_advantages(
     the mean of that return over the peers that also reached ante k. Peers that
     died earlier are excluded, so reaching ante k is credited to the earlier
     antes' decisions, not to ante k's. An ante no peer reached has no baseline
-    and gets zero advantage (invalid-action floors still apply).
+    and gets zero advantage. Ante advantages are then shifted so the seed's
+    games average zero under the per-game token mean the loss uses. If no
+    action on the seed was valid, rejected actions get no floor: every game
+    failed alike, so the update is left to the KL anchor.
 
     Scale once per seed using complete policy returns (floor 1 reward unit),
     never per context segment. Task scores
@@ -3383,6 +3386,36 @@ def _assign_action_advantages(
                     starts.setdefault(antes[turn], games[game][turn])
         mean = sum(totals.values()) / len(totals)
         scale = max(1.0, math.sqrt(sum((x - mean) ** 2 for x in totals.values()) / len(totals)))
+
+        def ante_advantage(game: int, turn: int) -> float:
+            ante = game_antes[game][turn]
+            peers = [starts[ante] for peer, starts in ante_returns.items() if peer != game and ante in starts]
+            return (ante_returns[game][ante] - sum(peers) / len(peers)) / scale if peers else 0.0
+
+        center = 0.0
+        # Without a valid action on the seed there is nothing to move toward;
+        # flooring every action would only push down whatever was sampled.
+        apply_floor = not by_ante or any(
+            float(action["intervention_penalty"]) == 0
+            for index in indices for action in samples[index].metadata["action_credit"]
+        )
+        if by_ante:
+            # The loss averages each game over its own tokens. A game that died
+            # early has all its tokens in the antes it lost, while a survivor
+            # spreads its credit over later, weakly compared antes, so the raw
+            # per-game means sum below zero. Recenter so the seed's games
+            # average zero and updates do not push down the policy's own samples.
+            weighted: dict[int, list[float]] = {}
+            for index in indices:
+                game = int(samples[index].rollout_id)
+                for action in samples[index].metadata["action_credit"]:
+                    tokens = sum(end - start for start, end in
+                                 action.get("policy_token_spans", [[action["token_start"], action["token_end"]]]))
+                    totals_for_game = weighted.setdefault(game, [0.0, 0])
+                    totals_for_game[0] += ante_advantage(game, int(action["turn"])) * tokens
+                    totals_for_game[1] += tokens
+            game_means = [value / count for value, count in weighted.values() if count]
+            center = sum(game_means) / len(game_means) if game_means else 0.0
         for index in indices:
             sample = samples[index]
             game = int(sample.rollout_id)
@@ -3390,15 +3423,12 @@ def _assign_action_advantages(
             for action in sample.metadata["action_credit"]:
                 turn = int(action["turn"])
                 if by_ante:
-                    ante = game_antes[game][turn]
-                    peers = [starts[ante] for peer, starts in ante_returns.items()
-                             if peer != game and ante in starts]
-                    advantage = (ante_returns[game][ante] - sum(peers) / len(peers)) / scale if peers else 0.0
+                    advantage = ante_advantage(game, turn) - center
                 else:
                     baseline = sum(turns.get(turn, 0.0) for peer, turns in games.items() if peer != game) / (len(games) - 1)
                     advantage = (float(action["return_to_go"]) - baseline) / scale
                 penalty = float(action["intervention_penalty"])
-                if penalty < 0:
+                if penalty < 0 and apply_floor:
                     advantage = min(advantage, penalty / scale, -invalid_weight)
                 for start, end in action.get("policy_token_spans", [[action["token_start"], action["token_end"]]]):
                     if not action["token_start"] <= start < end <= action["token_end"]:

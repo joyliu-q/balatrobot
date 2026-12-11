@@ -432,8 +432,10 @@ def test_ante_credit_compares_games_at_the_same_ante_not_the_same_decision(harne
     b = credit_sample(2, 8, [8, 3, 2], antes=[1, 2, 2])
     harness["normalize_episode_rewards"](ANTE_CREDIT, [a, b])
     # Ante 1: 10 vs 8. Ante 2: 6 vs 3. Ante 3: only A reached it, no baseline.
-    assert action_advantages(a) == [2, 2, 3, 3, 0]
-    assert action_advantages(b) == [-2, -3, -3]
+    # Every action has two tokens, so A's game mean is 2 and B's is -8/3; the
+    # shift that makes them average zero is +1/3.
+    assert action_advantages(a) == pytest.approx([x + 1 / 3 for x in [2, 2, 3, 3, 0]])
+    assert action_advantages(b) == pytest.approx([x + 1 / 3 for x in [-2, -3, -3]])
 
 
 def test_ante_credit_baseline_excludes_peers_that_died_earlier(harness):
@@ -446,9 +448,11 @@ def test_ante_credit_baseline_excludes_peers_that_died_earlier(harness):
     totals = [10, 6, -2]
     mean = sum(totals) / 3
     scale = math.sqrt(sum((x - mean) ** 2 for x in totals) / 3)
-    assert action_advantages(samples[0])[1] == pytest.approx((6 - 2) / scale)
-    assert action_advantages(samples[1])[1] == pytest.approx((2 - 6) / scale)
-    assert action_advantages(samples[2])[0] == pytest.approx((-2 - 8) / scale)
+    # Raw game means: A (8 + 4) / 2, B (2 - 4) / 2, C -10; recentering adds 5/3.
+    shift = 5 / 3 / scale
+    assert action_advantages(samples[0])[1] == pytest.approx((6 - 2) / scale + shift)
+    assert action_advantages(samples[1])[1] == pytest.approx((2 - 6) / scale + shift)
+    assert action_advantages(samples[2])[0] == pytest.approx((-2 - 8) / scale + shift)
 
 
 def test_ante_credit_keeps_the_invalid_action_floor(harness):
@@ -457,6 +461,46 @@ def test_ante_credit_keeps_the_invalid_action_floor(harness):
     a.metadata["action_credit"][1]["intervention_penalty"] = -2
     harness["normalize_episode_rewards"](ANTE_CREDIT, [a, b])
     assert action_advantages(a) == [2, -5]
+
+
+def test_ante_credit_game_means_average_zero_under_the_per_game_token_mean(harness):
+    # The loss averages each game over its own tokens. Without recentering, the
+    # game that died early (all tokens in the ante it lost) outweighs the
+    # survivor, whose credit is diluted by an ante nobody else reached, so
+    # every update would push down the policy's own samples on average.
+    a = credit_sample(1, 10, [10, 9, 6, 5, 1, 1], antes=[1, 1, 2, 2, 3, 3])
+    b = credit_sample(2, 8, [8, 7, 6], antes=[1, 1, 1])
+    for action, width in zip(a.metadata["action_credit"], [2, 5, 2, 3, 4, 6], strict=True):
+        action["token_end"] = action["token_start"] + width
+    harness["normalize_episode_rewards"](ANTE_CREDIT, [a, b])
+    def game_mean(sample):
+        spans = sample.train_metadata["balatro_action_advantages"]
+        tokens = sum(s["end"] - s["start"] for s in spans)
+        return sum(s["advantage"] * (s["end"] - s["start"]) for s in spans) / tokens
+    assert game_mean(a) + game_mean(b) == pytest.approx(0)
+    assert game_mean(a) > 0 > game_mean(b)
+
+
+def test_ante_credit_skips_the_invalid_floor_when_no_action_on_the_seed_was_valid(harness):
+    # A collapsed policy rejects every action in every game. Flooring them all
+    # would push down whatever it sampled with nothing valid to move toward.
+    samples = [credit_sample(1, -6, [-6, -4, -2]), credit_sample(2, -6, [-6, -4, -2])]
+    for sample in samples:
+        for action in sample.metadata["action_credit"]:
+            action["intervention_penalty"] = -2
+    harness["normalize_episode_rewards"](ANTE_CREDIT, samples)
+    assert action_advantages(samples[0]) == [0, 0, 0]
+    assert action_advantages(samples[1]) == [0, 0, 0]
+
+
+def test_ante_credit_keeps_the_floor_while_any_action_on_the_seed_is_valid(harness):
+    samples = [credit_sample(1, -6, [-6, -4, -2]), credit_sample(2, -4, [-4, -2, 0])]
+    for action in samples[0].metadata["action_credit"]:
+        action["intervention_penalty"] = -2
+    samples[1].metadata["action_credit"][0]["intervention_penalty"] = -2
+    harness["normalize_episode_rewards"](ANTE_CREDIT, samples)
+    assert action_advantages(samples[0]) == [-5, -5, -5]
+    assert action_advantages(samples[1])[0] == -5 and action_advantages(samples[1])[1] > 0
 
 
 def test_ante_credit_is_invariant_to_segmentation_and_sample_order(harness):
